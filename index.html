@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en-NZ">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How many left</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text x='50' y='54' font-size='82' text-anchor='middle' dominant-baseline='middle'>&#x1F3CE;&#xFE0F;</text></svg>">
+<style>
+:root{color-scheme:light;--bg:#eef1f4;--card:#fff;--ink:#17202a;--mute:#5b6875;--line:#cfd6dd;--go:#0b5c8e;--gotext:#fff}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#12171c;--card:#1b2229;--ink:#e8edf2;--mute:#9aa7b4;--line:#333e49;--go:#6cc0f0;--gotext:#08131b}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:52rem;margin:auto;padding:1.25rem}
+h1{font-size:2rem;margin:.5rem 0}
+form{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.75rem;background:var(--card);padding:1rem;border:1px solid var(--line);border-radius:8px}
+label{display:grid;gap:.25rem;color:var(--mute);font-size:.9rem}
+input,button{font:inherit;padding:.55rem;border:1px solid var(--line);border-radius:5px;background:var(--card);color:var(--ink);min-width:0}
+button{background:var(--go);color:var(--gotext);border:0;font-weight:600;cursor:pointer;align-self:end}
+.check{display:flex;gap:.4rem;align-items:center;align-self:end;padding:.55rem 0}
+#status{min-height:1.5em;color:var(--mute)}
+.plate{display:inline-block;background:#fff;color:#111;border:3px solid #111;border-radius:8px;padding:0 1rem;font:700 2.6rem/1.3 "Arial Narrow",Arial,sans-serif;letter-spacing:.08em}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;background:var(--card)}
+th,td{text-align:left;padding:.4rem .6rem;border-bottom:1px solid var(--line)}
+th:last-child,td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+a{color:var(--go)}
+th button{background:none;color:inherit;padding:0;font-weight:700;white-space:nowrap}
+footer{color:var(--mute);font-size:.85rem;margin-top:2rem}
+</style>
+</head>
+<body>
+<main>
+<h1>How many left</h1>
+<form id="f">
+  <label>Make<input name="make" placeholder="Toyota" list="makes" autocomplete="off"></label>
+  <label>Model<input name="model" placeholder="Altezza" list="models" autocomplete="off"></label>
+  <label>Keyword<input name="kw" placeholder="wagon, turbo, RS200"></label>
+  <label>Year from<input name="from" type="number" min="1885" max="2100"></label>
+  <label>Year to<input name="to" type="number" min="1885" max="2100"></label>
+  <label class="check"><input name="byyear" type="checkbox" checked> Split by year</label>
+  <button type="button" id="go">Search</button>
+</form>
+<datalist id="makes"></datalist><datalist id="models"></datalist>
+<p id="status" role="status">This page isn’t running its script. Download the file and open it in Chrome, Edge, Safari or Firefox.</p>
+<div id="total"></div>
+<div id="matches"></div>
+<div id="close"></div>
+<footer>Source: NZTA Waka Kotahi Motor Vehicle Register open data (CC BY 4.0). Counts are vehicles on the register at the last monthly snapshot. The keyword searches make, model, sub-model and body type.</footer>
+</main>
+<script>
+const HUB="https://opendata-nzta.opendata.arcgis.com/api/search/v1/collections/all/items/7b4df667d5014f1a93e6050b31d18407";
+const FALLBACK="https://services.arcgis.com/CXBb7LAjgIIdcsPt/arcgis/rest/services/MVR_Mar26/FeatureServer";
+const $=id=>document.getElementById(id), form=$("f");
+let endpoint, run=0;
+
+async function getJSON(url,params){
+  const r=await fetch(params?url+"?"+new URLSearchParams(params):url,{signal:AbortSignal.timeout(30000)});
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  const d=await r.json();
+  if(d.error) throw new Error(d.error.message);
+  return d;
+}
+// NZTA renames the service when it republishes, so look up the current one first.
+async function queryURL(){
+  if(endpoint) return endpoint;
+  let svc=FALLBACK;
+  try{
+    const d=await getJSON(HUB), u=(d.properties||d).url||"";
+    if(u.includes("/FeatureServer")) svc=u.split("/FeatureServer")[0]+"/FeatureServer";
+  }catch(e){}
+  const m=await getJSON(svc,{f:"json"}), t=[...(m.tables||[]),...(m.layers||[])][0];
+  return endpoint=`${svc}/${t.id}/query`;
+}
+async function grouped(where,fields){
+  const url=await queryURL(); let out=[];
+  for(let page=0;page<40;page++){
+    const d=await getJSON(url,{where,f:"json",
+      groupByFieldsForStatistics:fields.join(","),orderByFields:fields.join(","),
+      outStatistics:JSON.stringify([{statisticType:"count",onStatisticField:"OBJECTID",outStatisticFieldName:"n"}]),
+      resultOffset:out.length,resultRecordCount:2000});
+    const rows=d.features.map(x=>x.attributes);
+    out=out.concat(rows);
+    if(!rows.length||(rows.length<2000&&!d.exceededTransferLimit)) return out;
+  }
+  throw new Error("Too many results. Add a make or narrow the years.");
+}
+
+const clean=s=>s.trim().toUpperCase().replace(/[%_]/g,"");
+const sql=s=>s.replace(/'/g,"''");
+const norm=s=>(s||"").toUpperCase().replace(/[^A-Z0-9]/g,"");
+function years(q){
+  const w=[];
+  if(q.from) w.push("VEHICLE_YEAR>="+Number(q.from));
+  if(q.to) w.push("VEHICLE_YEAR<="+Number(q.to));
+  return w;
+}
+function distance(a,b){
+  let p=[...Array(b.length+1).keys()];
+  for(let i=1;i<=a.length;i++){
+    const c=[i];
+    for(let j=1;j<=b.length;j++) c[j]=Math.min(p[j]+1,c[j-1]+1,p[j-1]+(a[i-1]!==b[j-1]));
+    p=c;
+  }
+  return p[b.length];
+}
+function score(q,c){
+  q=norm(q); c=norm(c);
+  if(!q||!c) return 0;
+  if(q===c) return 1;
+  if(c.startsWith(q)||(c.length>2&&q.startsWith(c))) return .9;
+  if(q.length>2&&c.includes(q)) return .8;
+  if(q.length>3&&distance(q,c.slice(0,q.length))<=(q.length>5?2:1)) return .7;
+  const pairs=s=>new Set([...s].slice(1).map((x,i)=>s[i]+x));
+  const a=pairs(q), b=pairs(c), same=[...a].filter(x=>b.has(x)).length;
+  return a.size+b.size?2*same/(a.size+b.size):0;
+}
+
+function el(tag,text){const e=document.createElement(tag); if(text!=null) e.textContent=text; return e}
+// Blank values sort first; text sorts so that 2 comes before 10.
+function compare(a,b){
+  const x=a??"", y=b??"";
+  if(x===""||y==="") return (x!=="")-(y!=="");
+  return String(x).trim().localeCompare(String(y).trim(),"en-NZ",{numeric:true,sensitivity:"base"});
+}
+// order = default column priority; leave it out to keep the rows as given.
+function table(box,title,heads,rows,pick,order){
+  box.replaceChildren(el("h2",title));
+  if(!rows.length){box.append(el("p","None found.")); return}
+  const t=el("table"), head=t.createTHead().insertRow(), body=t.createTBody(), wrap=el("div"); wrap.className="scroll";
+  const byDefault=(a,b)=>{for(const i of order||[]){const c=compare(a[i],b[i]); if(c) return c} return 0};
+  const base=[...rows].sort(byDefault);
+  let col=-1, dir=1;
+  const draw=()=>{
+    body.replaceChildren();
+    const list=col<0?base:[...base].sort((a,b)=>dir*compare(a[col],b[col]));
+    list.forEach(r=>{
+      const tr=body.insertRow();
+      r.forEach((v,i)=>{
+        const td=tr.insertCell();
+        if(pick&&i===1){const a=el("a",v||"(blank)"); a.href="#"; a.onclick=e=>{e.preventDefault(); pick(r)}; td.append(a)}
+        else td.textContent=heads[i]==="Qty"?v.toLocaleString("en-NZ"):v??"";
+      });
+    });
+    [...head.cells].forEach((th,i)=>{
+      th.firstChild.textContent=heads[i]+(i===col?(dir>0?" ▲":" ▼"):"");
+      th.setAttribute("aria-sort",i===col?(dir>0?"ascending":"descending"):"none");
+    });
+  };
+  heads.forEach((x,i)=>{
+    const th=el("th"), btn=el("button"); btn.type="button";
+    btn.onclick=()=>{dir=i===col?-dir:1; col=i; draw()};
+    th.append(btn); head.append(th);
+  });
+  draw(); wrap.append(t); box.append(wrap);
+}
+
+async function search(){
+  const me=++run, q=Object.fromEntries(new FormData(form));
+  const make=clean(q.make), model=clean(q.model), kw=clean(q.kw);
+  ["total","matches","close"].forEach(i=>$(i).replaceChildren());
+  if(!make&&!model&&!kw){$("status").textContent="Enter a make, model or keyword."; return}
+  if(q.from&&q.to&&+q.from>+q.to){$("status").textContent="Year from is later than year to. Swap them and search again."; return}
+  try{history.replaceState(null,"","#"+new URLSearchParams({...q,byyear:q.byyear?"on":"off"}))}catch(e){}
+  $("status").textContent="Searching the register…";
+  try{
+    const w=years(q);
+    if(make) w.push(`UPPER(MAKE) LIKE '${sql(make)}%'`);
+    if(model) w.push(`UPPER(MODEL) LIKE '%${sql(model)}%'`);
+    kw.split(/\s+/).filter(Boolean).forEach(k=>w.push("("+["MAKE","MODEL","SUBMODEL","BODY_TYPE"].map(f=>`UPPER(${f}) LIKE '%${sql(k)}%'`).join(" OR ")+")"));
+    const fields=["MAKE","MODEL","SUBMODEL"]; if(q.byyear) fields.push("VEHICLE_YEAR");
+    const rows=await grouped(w.join(" AND "),fields);
+    if(me!==run) return;
+    rows.sort((a,b)=>b.n-a.n);
+    const sum=rows.reduce((s,r)=>s+r.n,0), plate=el("div",sum.toLocaleString("en-NZ")); plate.className="plate";
+    $("total").append(plate,el("p","vehicles match your search"));
+    const heads=["Make","Model","Sub-model"]; if(q.byyear) heads.push("Year"); heads.push("Qty");
+    table($("matches"),"Matches",heads,rows.slice(0,500).map(r=>[...fields.map(f=>r[f]),r.n]),null,q.byyear?[0,1,3,2]:[0,1,2]);
+    if(rows.length>500) $("matches").append(el("p","Showing the 500 largest. Narrow the search to see the rest."));
+    $("status").textContent="Looking for close matches…";
+    await closeMatches(q,make,model||kw,rows,me);
+    if(me===run) $("status").textContent="Done.";
+  }catch(e){
+    if(me===run) $("status").textContent=`The search didn't finish: ${e.message}. Check your connection and try again.`;
+  }
+}
+
+async function closeMatches(q,make,term,found,me){
+  const w=years(q), all=w.join(" AND ")||"1=1";
+  let pool=await grouped(make?[...w,`UPPER(MAKE) LIKE '${sql(make)}%'`].join(" AND "):all,["MAKE","MODEL"]);
+  let title="Close matches";
+  if(make&&!pool.length){           // probably a misspelt make
+    const makes=await grouped(all,["MAKE"]);
+    const best=makes.map(m=>({m:m.MAKE,s:score(make,m.MAKE)})).sort((a,b)=>b.s-a.s)[0];
+    if(best&&best.s>=.5){
+      pool=await grouped([...w,`MAKE='${sql(best.m)}'`].join(" AND "),["MAKE","MODEL"]);
+      title="Did you mean "+best.m+"?";
+    }
+  }
+  if(me!==run) return;
+  const shown=new Set(found.map(r=>r.MAKE+"|"+r.MODEL));
+  const list=pool.filter(r=>!shown.has(r.MAKE+"|"+r.MODEL))
+    .map(r=>({...r,s:term?score(term,r.MODEL):1}))
+    .filter(r=>r.s>=.5).sort((a,b)=>b.s-a.s||b.n-a.n).slice(0,20);
+  table($("close"),term?title:"Models of this make",["Make","Model","Qty"],list.map(r=>[r.MAKE,r.MODEL,r.n]),
+    r=>{form.make.value=r[0]; form.model.value=r[1]||""; form.kw.value=""; search(); scrollTo(0,0)});
+}
+
+// Type-and-find: suggestions come from the register itself.
+const lists={};
+function names(key,where,field){
+  lists[key]??=grouped(where,[field]).then(rows=>rows.filter(r=>r[field]).sort((a,b)=>b.n-a.n).map(r=>r[field]))
+    .catch(()=>{delete lists[key]; return []});
+  return lists[key];
+}
+function fill(id,all,typed){
+  const t=clean(typed);
+  const starts=all.filter(v=>v.toUpperCase().startsWith(t));
+  const within=all.filter(v=>!v.toUpperCase().startsWith(t)&&v.toUpperCase().includes(t));
+  $(id).replaceChildren(...starts.concat(within).slice(0,50).map(v=>new Option(v,v)));
+}
+async function suggestMakes(){
+  const all=await names("makes","1=1","MAKE");
+  fill("makes",all,form.make.value);
+}
+async function suggestModels(){
+  const make=clean(form.make.value);
+  if(!make){$("models").replaceChildren(); return}
+  const all=await names("models:"+make,`UPPER(MAKE) LIKE '${sql(make)}%'`,"MODEL");
+  if(make===clean(form.make.value)) fill("models",all,form.model.value);
+}
+form.make.onfocus=form.make.oninput=suggestMakes;
+form.make.onchange=suggestModels;
+form.model.onfocus=form.model.oninput=suggestModels;
+suggestMakes();
+
+form.onsubmit=e=>e.preventDefault();
+$("go").onclick=search;
+form.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault(); search()}};
+// A bookmarked search (the part after #) fills the form and runs again.
+const saved=new URLSearchParams(location.hash.slice(1));
+for(const [k,v] of saved){
+  const input=form.elements[k];
+  if(input) input.type==="checkbox"?input.checked=v!=="off":input.value=v;
+}
+if([...saved].length) search(); else $("status").textContent="Enter a make, model or keyword.";
+</script>
+</body>
+</html>
